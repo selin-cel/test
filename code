@@ -1,0 +1,165 @@
+const SOURCE_SHEET = 'Sheet1';
+const DASH_SHEET = 'Dashboard';
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('AI Dashboard')
+    .addItem('Refresh dashboard', 'buildDashboard')
+    .addItem('Open HTML dashboard', 'showDashboardDialog')
+    .addToUi();
+}
+
+function doGet() {
+  return HtmlService.createHtmlOutputFromFile('Index')
+    .setTitle('AI Subscriptions Dashboard')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+}
+
+function showDashboardDialog() {
+  const html = HtmlService.createHtmlOutputFromFile('Index').setWidth(1100).setHeight(800);
+  SpreadsheetApp.getUi().showModelessDialog(html, 'AI Subscriptions Dashboard');
+}
+
+function getDashboardData() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet() ||
+    SpreadsheetApp.openById('1AvrWI-2qwsNz0L_mYTzPi_hMtwhN_1EkMhYg1Pp1iko');
+  const values = ss.getSheetByName(SOURCE_SHEET).getDataRange().getDisplayValues();
+  const rows = [];
+  for (let i = 1; i < values.length; i++) {
+    const [who, costRaw, whatRaw, via, live, note, card, extra] = values[i];
+    if (!String(who).trim()) continue;
+    const costNum = parseFloat(String(costRaw).replace(/[$,]/g, ''));
+    const tool = /chat\s*gpt/i.test(whatRaw) ? 'ChatGPT'
+               : /cursor/i.test(whatRaw) ? 'Cursor'
+               : String(whatRaw).trim();
+    let status = 'Active';
+    if (/paused/i.test(note)) status = 'Paused';
+    else if (/closed/i.test(note)) status = 'Closed';
+    else if (/\bno\b/i.test(live)) status = 'Inactive';
+    rows.push({ who: who.trim(), cost: isNaN(costNum) ? null : costNum, tool, via: String(via).trim(),
+                live, note, card, extra, status });
+  }
+  return { rows, updated: new Date().toISOString() };
+}
+
+function buildDashboard() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const data = getDashboardData().rows;
+  const rows = data;
+  const active = rows.filter(r => r.status === 'Active');
+  const priced = active.filter(r => r.cost !== null);
+  const off = rows.filter(r => r.status !== 'Active');
+  const activeSpend = sum(priced.map(r => r.cost));
+  const offSpend = sum(off.map(r => r.cost || 0));
+
+  let dash = ss.getSheetByName(DASH_SHEET);
+  if (dash) {
+    dash.getCharts().forEach(c => dash.removeChart(c));
+    dash.getBandings().forEach(b => b.remove());
+    dash.clear();
+  } else {
+    dash = ss.insertSheet(DASH_SHEET, 0);
+  }
+  dash.setHiddenGridlines(true);
+
+  dash.getRange('A1').setValue('AI Subscriptions Dashboard').setFontSize(18).setFontWeight('bold');
+  dash.getRange('A2').setValue('Updated ' + Utilities.formatDate(new Date(), ss.getSpreadsheetTimeZone(), 'MMM d, yyyy h:mm a') +
+    ' · Costs treated as monthly · Paused/Closed/"no" rows excluded from active spend')
+    .setFontColor('#666666').setFontStyle('italic');
+
+  const kpis = [
+    ['Monthly spend (active)', activeSpend, '$#,##0.00'],
+    ['Active seats', active.length, '0'],
+    ['Avg per seat', priced.length ? activeSpend / priced.length : 0, '$#,##0.00'],
+    ['Paused / closed / ended', off.length, '0'],
+    ['Spend no longer charged', offSpend, '$#,##0.00'],
+  ];
+  kpis.forEach(([label, val, fmt], i) => {
+    const col = 1 + i * 2;
+    dash.getRange(4, col).setValue(label).setFontColor('#666666').setFontSize(9);
+    dash.getRange(5, col).setValue(val).setNumberFormat(fmt).setFontSize(20).setFontWeight('bold');
+    dash.getRange(4, col, 2, 1).setBackground('#F3F4F6')
+      .setBorder(true, true, true, true, false, false, '#D1D5DB', SpreadsheetApp.BorderStyle.SOLID);
+  });
+
+  let row = 8;
+  const toolTbl = writeGroup(dash, row, 1, 'Active spend by tool', groupBy(priced, r => r.tool));
+  const viaTbl  = writeGroup(dash, row, 5, 'Active spend by payment channel', groupBy(priced, r => r.via));
+  row = Math.max(toolTbl.endRow, viaTbl.endRow) + 2;
+  const personTbl = writeGroup(dash, row, 1, 'Active spend by person / team', groupBy(priced, r => r.who));
+  const statusTbl = writeGroup(dash, row, 5, 'Seats by status', groupBy(rows, r => r.status), true);
+  row = Math.max(personTbl.endRow, statusTbl.endRow) + 2;
+
+  dash.getRange(row, 1).setValue('All subscriptions').setFontWeight('bold').setFontSize(12);
+  const header = ['Who', 'Tool', 'Via', 'Cost / mo', 'Status', 'Live?', 'Card', 'Note'];
+  const order = { Active: 0, Paused: 1, Inactive: 2, Closed: 3 };
+  const sorted = rows.slice().sort((a, b) => (order[a.status] - order[b.status]) || ((b.cost || 0) - (a.cost || 0)));
+  const body = sorted.map(r => [r.who, r.tool, r.via, r.cost === null ? '' : r.cost, r.status, r.live, r.card,
+    [r.note, r.extra].filter(Boolean).join(' · ')]);
+  dash.getRange(row + 1, 1, 1, header.length).setValues([header])
+    .setFontWeight('bold').setBackground('#111827').setFontColor('#FFFFFF');
+  if (body.length) {
+    const rng = dash.getRange(row + 2, 1, body.length, header.length).setValues(body);
+    dash.getRange(row + 2, 4, body.length, 1).setNumberFormat('$#,##0.00');
+    rng.applyRowBanding(SpreadsheetApp.BandingTheme.LIGHT_GREY, false, false);
+    const colors = { Active: '#15803D', Paused: '#B45309', Inactive: '#B45309', Closed: '#B91C1C' };
+    body.forEach((b, i) => dash.getRange(row + 2 + i, 5).setFontColor(colors[b[4]]).setFontWeight('bold'));
+  }
+
+  addBarChart(dash, toolTbl.dataRange, 'Active spend by tool', 8, 11);
+  addBarChart(dash, viaTbl.dataRange, 'Active spend by payment channel', 8, 17);
+  addBarChart(dash, personTbl.dataRange, 'Active spend by person / team', 28, 11, 900, 420);
+
+  dash.setColumnWidths(1, 10, 120);
+  dash.setColumnWidth(1, 170);
+  dash.setColumnWidth(8, 260);
+  SpreadsheetApp.flush();
+}
+
+function writeGroup(sheet, row, col, title, groups, countOnly) {
+  sheet.getRange(row, col).setValue(title).setFontWeight('bold').setFontSize(12);
+  const header = countOnly ? ['Status', 'Seats'] : ['Name', 'Spend / mo', 'Seats'];
+  sheet.getRange(row + 1, col, 1, header.length).setValues([header])
+    .setFontWeight('bold').setBackground('#E5E7EB');
+  const data = Object.keys(groups)
+    .map(k => countOnly ? [k, groups[k].seats] : [k, groups[k].spend, groups[k].seats])
+    .sort((a, b) => b[1] - a[1]);
+  let dataRange = null;
+  if (data.length) {
+    sheet.getRange(row + 2, col, data.length, header.length).setValues(data);
+    if (!countOnly) sheet.getRange(row + 2, col + 1, data.length, 1).setNumberFormat('$#,##0.00');
+    dataRange = sheet.getRange(row + 1, col, data.length + 1, 2);
+  }
+  return { endRow: row + 1 + data.length, dataRange };
+}
+
+function groupBy(list, keyFn) {
+  const out = {};
+  list.forEach(r => {
+    const k = keyFn(r) || '(blank)';
+    out[k] = out[k] || { spend: 0, seats: 0 };
+    out[k].spend += r.cost || 0;
+    out[k].seats += 1;
+  });
+  return out;
+}
+
+function addBarChart(sheet, range, title, row, col, width, height) {
+  if (!range) return;
+  const chart = sheet.newChart()
+    .setChartType(Charts.ChartType.BAR)
+    .addRange(range)
+    .setNumHeaders(1)
+    .setPosition(row, col, 0, 0)
+    .setOption('title', title)
+    .setOption('legend', { position: 'none' })
+    .setOption('colors', ['#4F46E5'])
+    .setOption('hAxis', { format: '$#,##0' })
+    .setOption('dataLabel', 'value')
+    .setOption('width', width || 440)
+    .setOption('height', height || 300)
+    .build();
+  sheet.insertChart(chart);
+}
+
+function sum(arr) { return arr.reduce((a, b) => a + b, 0); }
