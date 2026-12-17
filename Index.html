@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <script src="https://www.gstatic.com/charts/loader.js"></script>
+  <style>
+    :root { --fg:#111827; --muted:#6b7280; --line:#e5e7eb; --panel:#f9fafb; --accent:#4f46e5;
+            --ok:#15803d; --warn:#b45309; --bad:#b91c1c; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 24px; font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif; color: var(--fg); background: #fff; }
+    h1 { margin: 0; font-size: 26px; font-weight: 600; }
+    .lede { margin: 6px 0 20px; color: var(--muted); }
+    .lede b { color: var(--fg); }
+    .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 16px; }
+    .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; min-width: 0; }
+    .label { font-size: 12px; color: var(--muted); }
+    .value { font-size: 28px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 12px; margin-bottom: 16px; }
+    h2 { font-size: 15px; font-weight: 600; margin: 0 0 8px; }
+    .chart { width: 100%; min-height: 260px; }
+    .tablewrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+    th { font-size: 12px; color: var(--muted); font-weight: 600; }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    tr.off td { color: var(--muted); }
+    .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid var(--line); background: #fff; }
+    .Active { color: var(--ok); } .Paused, .Inactive { color: var(--warn); } .Closed { color: var(--bad); }
+    .note { font-size: 12px; color: var(--muted); margin-top: 8px; }
+    #status { color: var(--muted); }
+    .err { color: var(--bad); }
+  </style>
+</head>
+<body>
+  <h1>AI Subscriptions</h1>
+  <p class="lede" id="lede"><span id="status">Loading…</span></p>
+
+  <div class="tiles">
+    <div class="card"><div class="label">Monthly spend (active)</div><div class="value" id="k-spend">—</div><div class="sub">Sum of Cost for live subscriptions</div></div>
+    <div class="card"><div class="label">Active seats</div><div class="value" id="k-seats">—</div><div class="sub">Not paused, closed or marked "no"</div></div>
+    <div class="card"><div class="label">Average per seat</div><div class="value" id="k-avg">—</div><div class="sub">Active spend ÷ priced active seats</div></div>
+    <div class="card"><div class="label">Paused, closed or ended</div><div class="value" id="k-off">—</div><div class="sub"><span id="k-offspend">—</span> a month no longer charged</div></div>
+  </div>
+
+  <div class="grid2">
+    <div class="card"><h2>Active spend by tool</h2><div class="chart" id="c-tool"></div></div>
+    <div class="card"><h2>Active spend by payment channel</h2><div class="chart" id="c-via"></div></div>
+  </div>
+
+  <div class="card" style="margin-bottom:16px"><h2>Active spend by person or team</h2><div class="chart" id="c-person"></div></div>
+
+  <div class="card">
+    <h2>All subscriptions</h2>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>Who</th><th>Tool</th><th>Via</th><th class="num">Cost / mo</th><th>Status</th><th>Live?</th><th>Card</th><th>Note</th></tr></thead>
+        <tbody id="tbody"></tbody>
+      </table>
+    </div>
+    <p class="note">Costs are treated as monthly. "Paused now" / "Closed now" notes, or "no" in the Live? column, count as not active.</p>
+  </div>
+
+<script>
+  const money = (v) => '$' + Number(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const set = (id, text) => { document.getElementById(id).textContent = text; };
+  let DATA = null;
+
+  google.charts.load('current', { packages: ['corechart'] });
+  google.charts.setOnLoadCallback(() => {
+    google.script.run
+      .withSuccessHandler((d) => { DATA = d; render(); })
+      .withFailureHandler((e) => { const s = document.getElementById('status'); s.className = 'err'; s.textContent = 'Could not load data: ' + e.message; })
+      .getDashboardData();
+  });
+  window.addEventListener('resize', () => { if (DATA) drawCharts(); });
+
+  function group(list, key) {
+    const m = {};
+    list.forEach((r) => { const k = r[key] || '(blank)'; m[k] = m[k] || { spend: 0, seats: 0 }; m[k].spend += r.cost || 0; m[k].seats++; });
+    return Object.keys(m).map((k) => ({ label: k, spend: Math.round(m[k].spend * 100) / 100, seats: m[k].seats }))
+      .sort((a, b) => b.spend - a.spend);
+  }
+
+  function render() {
+    const rows = DATA.rows;
+    const active = rows.filter((r) => r.status === 'Active');
+    const priced = active.filter((r) => r.cost !== null);
+    const off = rows.filter((r) => r.status !== 'Active');
+    const spend = priced.reduce((a, r) => a + r.cost, 0);
+    const byTool = group(priced, 'tool');
+
+    set('k-spend', money(spend));
+    set('k-seats', String(active.length));
+    set('k-avg', priced.length ? money(spend / priced.length) : '—');
+    set('k-off', String(off.length));
+    set('k-offspend', money(off.reduce((a, r) => a + (r.cost || 0), 0)));
+
+    const lede = document.getElementById('lede');
+    lede.replaceChildren();
+    const b = (t) => { const e = document.createElement('b'); e.textContent = t; return e; };
+    lede.append('Active AI subscriptions cost ', b(money(spend)), ' a month across ', b(String(active.length)), ' seats');
+    if (byTool.length && spend) lede.append(', and ', b(byTool[0].label), ' accounts for ', b(Math.round(byTool[0].spend / spend * 100) + '%'), ' of it');
+    lede.append('. Updated ' + new Date(DATA.updated).toLocaleString() + '.');
+
+    const order = { Active: 0, Paused: 1, Inactive: 2, Closed: 3 };
+    const tbody = document.getElementById('tbody');
+    tbody.replaceChildren();
+    rows.slice().sort((a, c) => (order[a.status] - order[c.status]) || ((c.cost || 0) - (a.cost || 0))).forEach((r) => {
+      const tr = tbody.insertRow();
+      if (r.status !== 'Active') tr.className = 'off';
+      const add = (t, cls) => { const td = tr.insertCell(); if (cls) td.className = cls; td.textContent = t; };
+      add(r.who); add(r.tool); add(r.via);
+      add(r.cost === null ? '—' : money(r.cost), 'num');
+      const td = tr.insertCell(); const p = document.createElement('span'); p.className = 'pill ' + r.status; p.textContent = r.status; td.append(p);
+      add(r.live); add(r.card);
+      add([r.note, r.extra].filter(Boolean).join(' · '));
+    });
+
+    drawCharts();
+  }
+
+  function drawCharts() {
+    const priced = DATA.rows.filter((r) => r.status === 'Active' && r.cost !== null);
+    bar('c-tool', group(priced, 'tool'));
+    bar('c-via', group(priced, 'via'));
+    bar('c-person', group(priced, 'who'));
+  }
+
+  function bar(id, groups) {
+    const el = document.getElementById(id);
+    const dt = new google.visualization.DataTable();
+    dt.addColumn('string', 'Name');
+    dt.addColumn('number', 'Spend / mo');
+    dt.addColumn({ type: 'string', role: 'annotation' });
+    dt.addColumn({ type: 'string', role: 'tooltip' });
+    groups.forEach((g) => dt.addRow([g.label, g.spend, money(g.spend),
+      g.label + ': ' + money(g.spend) + ' / mo · ' + g.seats + ' seat' + (g.seats === 1 ? '' : 's')]));
+    const h = Math.max(160, groups.length * 32 + 40);
+    el.style.height = h + 'px';
+    new google.visualization.BarChart(el).draw(dt, {
+      legend: 'none', colors: ['#4f46e5'], height: h,
+      chartArea: { left: 150, top: 10, right: 60, bottom: 30 },
+      hAxis: { format: '$#,##0', minValue: 0, gridlines: { color: '#eee' } },
+      annotations: { textStyle: { fontSize: 11, color: '#111827' } },
+      bar: { groupWidth: '70%' }
+    });
+  }
+</script>
+</body>
+</html>
